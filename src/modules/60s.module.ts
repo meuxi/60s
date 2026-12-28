@@ -2,6 +2,7 @@ import { Common, dayjs, TZ_SHANGHAI } from '../common.ts'
 import { SolarDay } from 'tyme4ts'
 
 import type { RouterMiddleware } from '@oak/oak'
+import { DailyNewsCache, isIssueDate } from './daily-news-cache.ts'
 import { config } from '../config.ts'
 
 const WEEK_DAYS = ['日', '一', '二', '三', '四', '五', '六']
@@ -12,10 +13,39 @@ function getDayOfWeek(date?: string) {
 }
 
 class Service60s {
-  #cache = new Map<string, DailyNewsItem>()
+  #cache = new DailyNewsCache<DailyNewsItem>(30)
+
+  async #paper(ctx: Parameters<RouterMiddleware<'/60s'>>[0]) {
+    const { response, request } = ctx
+    const date = request.url.searchParams.get('date')
+    response.headers.set('Cache-Control', 'no-store')
+    const send = (status: number, data: unknown) => {
+      response.status = status
+      response.body = { code: status, data }
+    }
+
+    if (date !== null && !isIssueDate(date)) return send(400, null)
+    const newest = await this.#fetch(null)
+    if (!isIssueDate(newest.date)) return send(502, null)
+
+    const range = { limit: this.#cache.limit, latest: newest.date, first: this.#cache.first }
+    if (date && date < range.first) return send(410, range)
+    if (date && date > range.latest) return send(404, range)
+
+    const issue = date && date !== newest.date ? await this.#fetch(date) : newest
+    if (date && issue.date !== date) return send(404, range)
+    if (issue.date < this.#cache.first) return send(410, { ...range, first: this.#cache.first })
+
+    const news = issue.news.map(item => typeof item === 'string' ? item : item?.title)
+      .filter(title => typeof title === 'string' && title.trim())
+    if (!news.length) return send(502, null)
+    send(200, { ...range, date: issue.date, news, tip: issue.tip || '', updated: issue.updated || '' })
+  }
 
   handle(): RouterMiddleware<'/60s'> {
     return async (ctx) => {
+      if (ctx.request.url.searchParams.get('paper') === '1') return this.#paper(ctx)
+
       const forceUpdate = ctx.request.url.searchParams.has('force-update')
       const data = await this.#fetch(ctx.request.url.searchParams.get('date'), forceUpdate)
 
@@ -120,18 +150,23 @@ class Service60s {
   }
 
   async #fetch(date?: string | null, forceUpdate = false): Promise<DailyNewsItem> {
-    const today = date || Common.localeDate(Date.now()).replace(/\//g, '-')
-    const yesterday = Common.localeDate(Date.now() - 24 * 60 * 60 * 1000).replace(/\//g, '-')
-    const theDayBeforeYesterday = Common.localeDate(Date.now() - 2 * 24 * 60 * 60 * 1000).replace(/\//g, '-')
+    const now = Date.now()
+    const wallDay = Common.localeDate(now).replace(/\//g, '-')
+    const yesterday = Common.localeDate(now - 86_400_000).replace(/\//g, '-')
+    const theDayBeforeYesterday = Common.localeDate(now - 2 * 86_400_000).replace(/\//g, '-')
 
-    for (const date of [today, yesterday, theDayBeforeYesterday]) {
-      const cache = this.#cache.get(date)
-      if (cache && !forceUpdate) return cache
+    // The feed can fall back by two days before today's issue is published.
+    this.#cache.advance(theDayBeforeYesterday)
+    for (const day of new Set([date || wallDay, yesterday, theDayBeforeYesterday])) {
+      const cached = this.#cache.get(day)
+      if (cached && !forceUpdate) return cached
 
-      const data = await this.tryUrl(date)
-
+      const data = await this.tryUrl(day)
       if (data) {
-        this.#cache.set(date, data)
+        if (this.#cache.matches(day, data, wallDay)) {
+          this.#cache.advance(day)
+          this.#cache.set(day, data, wallDay)
+        }
         return data
       }
     }

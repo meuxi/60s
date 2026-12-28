@@ -1,6 +1,7 @@
 import { Common, dayjs, TZ_SHANGHAI } from '../common.ts'
 import { SolarDay } from 'tyme4ts'
 import type { RouterMiddleware } from '@oak/oak'
+import { DailyNewsCache } from './daily-news-cache.ts'
 
 const WEEK_DAYS = ['日', '一', '二', '三', '四', '五', '六']
 
@@ -22,11 +23,11 @@ interface DailyNewsItem {
 }
 
 class Service60sRss {
-  #cache = new Map<string, DailyNewsItem>()
+  #cache = new DailyNewsCache<DailyNewsItem>(7)
 
   handle(): RouterMiddleware<'/60s/rss'> {
     return async (ctx) => {
-      const items = await this.#fetchLast10Days()
+      const items = await this.#fetchRecentIssues()
       const rssXml = this.#generateRSS(items)
 
       ctx.response.type = 'application/xml'
@@ -52,11 +53,12 @@ class Service60sRss {
     return data as DailyNewsItem
   }
 
-  async #fetchLast10Days(): Promise<DailyNewsItem[]> {
+  async #fetchRecentIssues(): Promise<DailyNewsItem[]> {
     const now = dayjs().tz(TZ_SHANGHAI)
 
-    // Generate date strings for the last 7 days
-    const dates = Array.from({ length: 7 }, (_, i) => now.subtract(i, 'day').format('YYYY-MM-DD'))
+    const dates = Array.from({ length: this.#cache.limit }, (_, i) => now.subtract(i, 'day').format('YYYY-MM-DD'))
+    const wallDay = dates[0]
+    this.#cache.advance(wallDay)
 
     // Fetch all dates in parallel
     const results = await Promise.all(
@@ -69,7 +71,7 @@ class Service60sRss {
           // Try to fetch data
           const data = await this.#tryUrl(dateStr)
           if (data) {
-            this.#cache.set(dateStr, data)
+            this.#cache.set(dateStr, data, wallDay)
             return data
           }
           return null
